@@ -10,12 +10,15 @@ class WebRTCManager(
 ) {
     private lateinit var peerConnectionFactory: PeerConnectionFactory
     private var peerConnection: PeerConnection? = null
-    private lateinit var localAudioTrack: AudioTrack
 
-    // Fix #1: Queue ICE candidates until remote description is set
+    // nullable로 관리해서 dispose 후 null 세팅
+    private var localAudioTrack: AudioTrack? = null
+    private var audioSource: AudioSource? = null
+
     private val pendingIceCandidates = mutableListOf<IceCandidate>()
     private var isRemoteDescriptionSet = false
-    private var isClosed = false
+
+    @Volatile private var isClosed = false
 
     fun init() {
         if (!factoryInitialized) {
@@ -34,6 +37,7 @@ class WebRTCManager(
 
     fun createLocalAudioTrack() {
         val source = peerConnectionFactory.createAudioSource(MediaConstraints())
+        audioSource = source
         localAudioTrack = peerConnectionFactory.createAudioTrack("audio_track_0", source)
     }
 
@@ -47,30 +51,33 @@ class WebRTCManager(
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
         peerConnection = peerConnectionFactory.createPeerConnection(rtcConfig, observer)
-        peerConnection?.addTrack(localAudioTrack, listOf("stream_0"))
+        localAudioTrack?.let { peerConnection?.addTrack(it, listOf("stream_0")) }
     }
 
     fun createOffer() {
-        // Unified Plan에서는 addTrack()으로 sendrecv transceiver가 이미 설정되므로
-        // OfferToReceiveAudio 같은 Plan B 레거시 제약을 넣으면 M120+ 에서 예외 발생
+        if (isClosed) return
         peerConnection?.createOffer(sdpObserver("createOffer") { sdp ->
+            if (isClosed) return@sdpObserver
             peerConnection?.setLocalDescription(sdpObserver("setLocalDesc(offer)"), sdp)
             signalingClient.sendOffer(sdp.description)
         }, MediaConstraints())
     }
 
     fun createAnswer() {
+        if (isClosed) return
         peerConnection?.createAnswer(sdpObserver("createAnswer") { sdp ->
+            if (isClosed) return@sdpObserver
             peerConnection?.setLocalDescription(sdpObserver("setLocalDesc(answer)"), sdp)
             signalingClient.sendAnswer(sdp.description)
         }, MediaConstraints())
     }
 
-    // Fix #1 continued: flush queued candidates after remote description is set
     fun setRemoteDescription(sdp: String, type: SessionDescription.Type) {
+        if (isClosed) return
         val sessionDescription = SessionDescription(type, sdp)
         peerConnection?.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
+                if (isClosed) return
                 isRemoteDescriptionSet = true
                 synchronized(pendingIceCandidates) {
                     Log.d(TAG, "Remote desc set — flushing ${pendingIceCandidates.size} queued ICE candidates")
@@ -85,6 +92,7 @@ class WebRTCManager(
     }
 
     fun addIceCandidate(candidate: IceCandidate) {
+        if (isClosed) return
         if (isRemoteDescriptionSet) {
             peerConnection?.addIceCandidate(candidate)
         } else {
@@ -95,23 +103,41 @@ class WebRTCManager(
         }
     }
 
-    // double-close 방지: Hang Up → onDestroy 순서로 두 번 호출돼도 안전
     fun close() {
         if (isClosed) return
-        isClosed = true
+        isClosed = true  // 먼저 세팅 → 이후 네이티브 콜백에서 isClosed 확인 가능
         isRemoteDescriptionSet = false
         synchronized(pendingIceCandidates) { pendingIceCandidates.clear() }
+
+        // 해제 순서: PeerConnection → AudioTrack → AudioSource → Factory
+        // peerConnection.close() 후 반드시 dispose() 로 JNI 메모리 해제
         peerConnection?.close()
+        peerConnection?.dispose()
         peerConnection = null
+
+        localAudioTrack?.setEnabled(false)
+        localAudioTrack?.dispose()
+        localAudioTrack = null
+
+        audioSource?.dispose()
+        audioSource = null
+
+        // 모든 자식 객체가 dispose된 뒤 팩토리 해제
         if (::peerConnectionFactory.isInitialized) {
             peerConnectionFactory.dispose()
         }
     }
 
-    // Helper to reduce SdpObserver boilerplate while keeping error logging
     private fun sdpObserver(tag: String, onSuccess: (SessionDescription) -> Unit = {}): SdpObserver =
         object : SdpObserver {
-            override fun onCreateSuccess(sdp: SessionDescription) { onSuccess(sdp) }
+            override fun onCreateSuccess(sdp: SessionDescription) {
+                // close() 이후 해제된 네이티브 SDP 객체 접근 방지
+                if (isClosed) {
+                    Log.d(TAG, "$tag: skipping SDP callback — already closed")
+                    return
+                }
+                onSuccess(sdp)
+            }
             override fun onSetSuccess() {}
             override fun onCreateFailure(error: String) { Log.e(TAG, "$tag createFailure: $error") }
             override fun onSetFailure(error: String) { Log.e(TAG, "$tag setFailure: $error") }
@@ -119,7 +145,6 @@ class WebRTCManager(
 
     companion object {
         private const val TAG = "WebRTCManager"
-        // PeerConnectionFactory.initialize()는 앱 전체에서 1회만 호출해야 함
         @Volatile private var factoryInitialized = false
     }
 }

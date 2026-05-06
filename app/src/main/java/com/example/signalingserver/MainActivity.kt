@@ -21,11 +21,10 @@ import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
 import org.webrtc.SessionDescription
 
-// ── 에뮬레이터:   ws://10.0.2.2:8080
-// ── 실제 기기:    ws://[PC의 로컬 IP]:8080  (같은 Wi-Fi 필수)
+// 에뮬레이터: ws://10.0.2.2:8080  /  실제 기기: ws://[PC IP]:8080 (같은 Wi-Fi 필수)
 private const val SERVER_URL = "ws://10.0.2.2:8080"
 
-enum class CallState { IDLE, CONNECTING, CONNECTED, IN_CALL }
+enum class CallState { IDLE, CONNECTING, CONNECTED, INCOMING_CALL, CALLING, IN_CALL }
 
 class MainActivity : ComponentActivity() {
 
@@ -35,7 +34,6 @@ class MainActivity : ComponentActivity() {
     private var callState by mutableStateOf(CallState.IDLE)
     private var statusMessage by mutableStateOf("서버에 연결하려면 Connect를 누르세요")
 
-    // Fix #3: runtime permission launcher
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -53,6 +51,8 @@ class MainActivity : ComponentActivity() {
                     status = statusMessage,
                     onConnectClick = { requestMicThenConnect() },
                     onStartCallClick = { startCall() },
+                    onAcceptCallClick = { acceptCall() },
+                    onRejectCallClick = { rejectCall() },
                     onHangUpClick = { endCall() }
                 )
             }
@@ -75,6 +75,34 @@ class MainActivity : ComponentActivity() {
 
         signalingClient = SignalingClient(
             serverUrl = SERVER_URL,
+            onCallRequestReceived = {
+                // 상대방이 전화를 걸었을 때 수신 UI 표시
+                runOnUiThread {
+                    callState = CallState.INCOMING_CALL
+                    statusMessage = "전화가 오고 있습니다..."
+                }
+            },
+            onCallAccepted = {
+                // 상대방이 전화를 수락했을 때 CONNECTING으로 전환 후 WebRTC offer 생성
+                runOnUiThread {
+                    callState = CallState.CONNECTING
+                    statusMessage = "연결 중..."
+                }
+                webRTCManager.createOffer()
+            },
+            onCallRejected = {
+                runOnUiThread {
+                    callState = CallState.CONNECTED
+                    statusMessage = "상대방이 전화를 거절했습니다"
+                }
+            },
+            onCallCancelled = {
+                // 발신자가 수신 대기 중 취소했을 때
+                runOnUiThread {
+                    callState = CallState.CONNECTED
+                    statusMessage = "서버 연결됨 — 한 기기에서 Start Call을 누르세요"
+                }
+            },
             onOfferReceived = { sdp ->
                 Log.d(TAG, "Offer 수신 — Answer 생성 중")
                 runOnUiThread { statusMessage = "Offer 수신, 응답 중..." }
@@ -113,6 +141,8 @@ class MainActivity : ComponentActivity() {
             },
             onConnectionStateChange = { state: PeerConnection.PeerConnectionState ->
                 runOnUiThread {
+                    // endCall()이 이미 IDLE로 전환한 경우 stale 콜백 무시
+                    if (callState == CallState.IDLE) return@runOnUiThread
                     when (state) {
                         PeerConnection.PeerConnectionState.CONNECTED -> {
                             callState = CallState.IN_CALL
@@ -121,7 +151,7 @@ class MainActivity : ComponentActivity() {
                         PeerConnection.PeerConnectionState.DISCONNECTED,
                         PeerConnection.PeerConnectionState.FAILED -> {
                             callState = CallState.IDLE
-                            statusMessage = "연결 끊김 (${state.name})"
+                            statusMessage = "상대방이 통화를 종료했습니다"
                             restoreAudio()
                         }
                         else -> {}
@@ -131,18 +161,38 @@ class MainActivity : ComponentActivity() {
         )
 
         webRTCManager.createPeerConnection(observer)
-
-        // Fix #4: route audio to speaker before call starts
         setupAudio()
         signalingClient.connect()
     }
 
+    // Start Call 버튼 → call_request 전송 (WebRTC offer는 상대 수락 후 전송)
     private fun startCall() {
-        statusMessage = "전화 거는 중..."
-        webRTCManager.createOffer()
+        callState = CallState.CALLING
+        statusMessage = "상대방이 응답하기를 기다리는 중..."
+        signalingClient.sendCallRequest()
+    }
+
+    // 수신자가 "전화 받기" 누를 때 → call_accept 전송 → 발신자가 offer 생성
+    private fun acceptCall() {
+        callState = CallState.CONNECTING
+        statusMessage = "전화 연결 중..."
+        signalingClient.sendCallAccept()
+    }
+
+    // 수신자가 "거절" 누를 때
+    private fun rejectCall() {
+        callState = CallState.CONNECTED
+        statusMessage = "서버 연결됨 — 한 기기에서 Start Call을 누르세요"
+        signalingClient.sendCallReject()
     }
 
     private fun endCall() {
+        // 발신 대기 중 취소하거나 수신 중 앱 종료 시 상대에게 알림
+        when (callState) {
+            CallState.CALLING -> if (::signalingClient.isInitialized) signalingClient.sendCallCancel()
+            CallState.INCOMING_CALL -> if (::signalingClient.isInitialized) signalingClient.sendCallReject()
+            else -> {}
+        }
         if (::webRTCManager.isInitialized) webRTCManager.close()
         if (::signalingClient.isInitialized) signalingClient.disconnect()
         restoreAudio()
@@ -150,7 +200,6 @@ class MainActivity : ComponentActivity() {
         statusMessage = "통화 종료"
     }
 
-    // Fix #4: speaker output for P2P audio
     private fun setupAudio() {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
         am.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -179,6 +228,8 @@ fun CallScreen(
     status: String,
     onConnectClick: () -> Unit,
     onStartCallClick: () -> Unit,
+    onAcceptCallClick: () -> Unit,
+    onRejectCallClick: () -> Unit,
     onHangUpClick: () -> Unit
 ) {
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
@@ -211,6 +262,30 @@ fun CallScreen(
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(onClick = onHangUpClick, modifier = Modifier.fillMaxWidth()) {
                         Text("Disconnect")
+                    }
+                }
+                CallState.INCOMING_CALL -> {
+                    Text("전화가 오고 있습니다!", style = MaterialTheme.typography.headlineSmall)
+                    Spacer(Modifier.height(24.dp))
+                    Button(
+                        onClick = onAcceptCallClick,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("전화 받기")
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedButton(
+                        onClick = onRejectCallClick,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("거절")
+                    }
+                }
+                CallState.CALLING -> {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(24.dp))
+                    OutlinedButton(onClick = onHangUpClick, modifier = Modifier.fillMaxWidth()) {
+                        Text("취소")
                     }
                 }
                 CallState.IN_CALL -> {

@@ -7,17 +7,24 @@ import org.webrtc.IceCandidate
 
 class SignalingClient(
     private val serverUrl: String,
+    private val onCallRequestReceived: () -> Unit = {},
+    private val onCallAccepted: () -> Unit = {},
+    private val onCallRejected: () -> Unit = {},
+    private val onCallCancelled: () -> Unit = {},
     private val onOfferReceived: (String) -> Unit,
     private val onAnswerReceived: (String) -> Unit,
     private val onIceCandidateReceived: (sdp: String, sdpMid: String, sdpMLineIndex: Int) -> Unit,
-    // Fix #6: add connection state callbacks
     private val onConnected: () -> Unit = {},
     private val onDisconnected: () -> Unit = {}
 ) {
     private val client = OkHttpClient()
     private var webSocket: WebSocket? = null
 
+    // disconnect()로 의도적으로 닫은 경우 onDisconnected 콜백 억제
+    @Volatile private var intentionalDisconnect = false
+
     fun connect() {
+        intentionalDisconnect = false
         val request = Request.Builder().url(serverUrl).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
 
@@ -27,13 +34,16 @@ class SignalingClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                // Fix #6: wrap in try-catch to handle malformed messages
                 try {
                     val json = JSONObject(text)
                     when (json.getString("type")) {
-                        "offer"  -> onOfferReceived(json.getString("sdp"))
-                        "answer" -> onAnswerReceived(json.getString("sdp"))
-                        "ice"    -> onIceCandidateReceived(
+                        "call_request" -> onCallRequestReceived()
+                        "call_accept"  -> onCallAccepted()
+                        "call_reject"  -> onCallRejected()
+                        "call_cancel"  -> onCallCancelled()
+                        "offer"        -> onOfferReceived(json.getString("sdp"))
+                        "answer"       -> onAnswerReceived(json.getString("sdp"))
+                        "ice"          -> onIceCandidateReceived(
                             json.getString("candidate"),
                             json.getString("sdpMid"),
                             json.getInt("sdpMLineIndex")
@@ -47,15 +57,24 @@ class SignalingClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WebSocket failure: ${t.message}")
-                onDisconnected()
+                // 의도적 종료 중 failure가 와도 콜백 억제
+                if (!intentionalDisconnect) onDisconnected()
+                intentionalDisconnect = false
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket closed: $reason")
-                onDisconnected()
+                // 의도적 disconnect()로 닫힌 경우 onDisconnected 호출 안 함
+                if (!intentionalDisconnect) onDisconnected()
+                intentionalDisconnect = false
             }
         })
     }
+
+    fun sendCallRequest() = send(JSONObject().put("type", "call_request"))
+    fun sendCallAccept()  = send(JSONObject().put("type", "call_accept"))
+    fun sendCallReject()  = send(JSONObject().put("type", "call_reject"))
+    fun sendCallCancel()  = send(JSONObject().put("type", "call_cancel"))
 
     fun sendOffer(sdp: String) = send(
         JSONObject().put("type", "offer").put("sdp", sdp)
@@ -79,6 +98,7 @@ class SignalingClient(
     }
 
     fun disconnect() {
+        intentionalDisconnect = true
         webSocket?.close(1000, "Call ended")
         webSocket = null
     }
